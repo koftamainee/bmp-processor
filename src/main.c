@@ -1,7 +1,6 @@
 #include "bmp.h"
 #include "errors.h"
 #include "filters.h"
-#include "logger.h"
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -12,13 +11,17 @@ typedef struct {
   char arg[16];
 } Operation;
 
-static void random_name(char *buf, size_t sz) {
+static void random_name(char *buf, size_t max_len) {
   static const char chars[] =
       "abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789";
-  for (int i = 0; i < 10; i++)
+  size_t name_len = 5 + (rand() % 11);
+  if (name_len > max_len - 5)
+    name_len = max_len - 5;
+
+  for (size_t i = 0; i < name_len; i++)
     buf[i] = chars[rand() % (sizeof(chars) - 1)];
-  buf[10] = '\0';
-  strcat(buf, ".bmp");
+
+  strcpy(buf + name_len, ".bmp");
 }
 
 static err_t apply_operation(Image *img, const char *flag, const char *arg) {
@@ -41,51 +44,50 @@ static err_t apply_operation(Image *img, const char *flag, const char *arg) {
   return INVALID_CLI_ARGUMENT;
 }
 
-static err_t process(Image *src, const char *flag, const char *arg,
-                     const char *base_name) {
-  Image copy = {
-      .width = src->width, .height = src->height, .stride = src->stride};
-  copy.data = malloc(copy.stride * copy.height);
-  if (!copy.data)
-    return MEMORY_ALLOCATION_ERROR;
-  memcpy(copy.data, src->data, copy.stride * copy.height);
+static err_t save_intermediate(Image *img, const char *base_name,
+                               int is_final) {
+  char out_file[512];
 
-  err_t err = apply_operation(&copy, flag, arg);
-  if (err) {
-    log_error("Failed to apply %s: %d", flag, err);
-    free(copy.data);
-    return err;
+  if (is_final) {
+    snprintf(out_file, sizeof(out_file), "%s-output.bmp", base_name);
+  } else {
+    char tmp[32];
+    random_name(tmp, sizeof(tmp) - 1);
+    snprintf(out_file, sizeof(out_file), "%s-%s", base_name, tmp);
   }
 
-  char tmp[32], out_file[512];
-  random_name(tmp, sizeof(tmp));
-  snprintf(out_file, sizeof(out_file), "%s-%s", base_name, tmp);
-
-  err = bmp_save(out_file, &copy);
+  err_t err = bmp_save(out_file, img);
   if (!err)
-    log_info("Saved '%s'", out_file);
+    printf("Successfully saved: '%s'\n", out_file);
   else
-    log_error("Failed to save '%s': %d", out_file, err);
+    printf("Error: Failed to save '%s' (error code: %d)\n", out_file, err);
 
-  free(copy.data);
   return err;
 }
 
 int main(int argc, char *argv[]) {
-  log_add_fp(stdout, LOG_INFO);
   srand((unsigned)time(NULL));
 
   if (argc < 3) {
-    log_error("Usage: %s <input.bmp> [flags]", argv[0]);
+    printf("Usage: %s <input.bmp> [flags]\n", argv[0]);
+    printf("Available flags:\n");
+    printf("  -mono              Convert to monochrome\n");
+    printf("  -negate            Apply negative filter\n");
+    printf("  -rgb               Apply RGB filter\n");
+    printf("  -blur <amount>     Apply blur with specified amount\n");
+    printf("  -bounds <char>     Apply bounds filter with character\n");
     return INVALID_CLI_ARGUMENT;
   }
 
   Image img = {0};
   err_t err = bmp_load(argv[1], &img);
   if (err) {
-    log_error("Failed to load BMP '%s': %d", argv[1], err);
+    printf("Error: Failed to load BMP file '%s' (error code: %d)\n", argv[1],
+           err);
     return err;
   }
+
+  printf("Loaded image: %s (%d x %d pixels)\n", argv[1], img.width, img.height);
 
   char base_name[256];
   strncpy(base_name, argv[1], sizeof(base_name) - 1);
@@ -94,14 +96,43 @@ int main(int argc, char *argv[]) {
   if (dot)
     *dot = '\0';
 
+  int num_operations = argc - 2;
+  int operation_count = 0;
+
+  printf("Applying %d operation(s):\n", num_operations);
+
+  // Save the original as first intermediate
+
   for (int i = 2; i < argc; i++) {
     const char *flag = argv[i];
     const char *arg = (i + 1 < argc && (strcmp(flag, "-blur") == 0 ||
                                         strcmp(flag, "-bounds") == 0))
                           ? argv[++i]
                           : NULL;
-    process(&img, flag, arg, base_name);
+
+    printf("Operation %d: %s", operation_count + 1, flag);
+    if (arg)
+      printf(" %s", arg);
+    printf("\n");
+
+    // Apply operation directly to the image
+    err = apply_operation(&img, flag, arg);
+    if (err) {
+      printf("Error: Failed to apply %s (error code: %d)\n", flag, err);
+      image_free(&img);
+      return err;
+    }
+
+    // Check if this is the final operation
+    int is_final = (operation_count == num_operations - 1);
+
+    // Save intermediate or final result
+    save_intermediate(&img, base_name, is_final);
+    operation_count++;
   }
+
+  printf("Processing complete. Final result saved as: %s-output.bmp\n",
+         base_name);
 
   image_free(&img);
   return 0;
